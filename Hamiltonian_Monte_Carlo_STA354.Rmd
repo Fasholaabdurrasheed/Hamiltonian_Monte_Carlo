@@ -1,0 +1,418 @@
+---
+title: "Hamiltonian Monte Carlo (HMC) for Efficient Bayesian Inference"
+author:
+- 'Course Title: Statistical Computing'
+- 'Course Code: STA354'
+- '(24/56G151)'
+- '(24/56EG031)'
+date: "`r Sys.Date()`"
+output:
+  word_document:
+    toc: true
+  pdf_document:
+    toc: true
+    number_sections: true
+course: Statistical Computing
+---
+
+# Introduction
+
+Bayesian inference updates prior beliefs about unknown parameters using observed data through Bayes' theorem:
+
+$$
+p(\theta \mid y) = \frac{p(y \mid \theta) p(\theta)}{p(y)}.
+$$
+
+In many realistic problems, the posterior distribution $p(\theta \mid y)$ cannot be obtained in closed form, so simulation-based methods are used. Markov Chain Monte Carlo (MCMC) methods generate dependent samples from the posterior and approximate expectations numerically.
+
+A classical MCMC algorithm is Random Walk Metropolis (RWM). Although simple to implement, RWM often has poor performance in practice because it behaves like a random walk: it takes many small, local moves, resulting in high autocorrelation and slow exploration of the posterior space.
+
+Hamiltonian Monte Carlo (HMC) addresses this limitation by introducing auxiliary momentum variables and using gradient information from the log-posterior to generate informed proposals. Instead of diffusing randomly, HMC follows trajectories guided by Hamiltonian dynamics, allowing larger moves with high acceptance probability. This typically yields faster mixing, lower autocorrelation, and more efficient inference.
+
+# Objectives
+
+The objectives of this project are:
+
+1. To implement Hamiltonian Monte Carlo (HMC) for Bayesian inference.
+2. To improve sampling efficiency relative to standard MCMC.
+3. To compare HMC with Random Walk Metropolis.
+4. To analyze convergence and performance using graphical and numerical diagnostics.
+
+# Methodology
+
+## 3.1 Concept of Hamiltonian Dynamics
+
+HMC augments the target parameter $\theta$ with an auxiliary momentum variable $p$. The pair $(\theta, p)$ defines a state in phase space. The Hamiltonian is defined as
+
+$$
+H(\theta, p) = U(\theta) + K(p),
+$$
+
+where
+
+$$
+U(\theta) = -\log p(\theta \mid y)
+$$
+
+is the potential energy and
+
+$$
+K(p) = \frac{1}{2} p^T M^{-1} p
+$$
+
+is the kinetic energy with mass matrix $M$.
+
+The target posterior is encoded in $U(\theta)$, while $K(p)$ is typically chosen as a Gaussian kinetic term by sampling $p \sim \mathcal{N}(0, M)$. Under exact Hamiltonian dynamics, total energy $H(\theta,p)$ is conserved, enabling long-distance proposals that remain in high-probability regions.
+
+## 3.2 Key Idea of HMC
+
+The key idea of HMC is to exploit gradients of the log-posterior to move efficiently through parameter space.
+
+1. Gradients provide directional information toward regions of high posterior density.
+2. Trajectories reduce random walk behavior seen in RWM.
+3. The algorithm can produce distant proposals with good acceptance rates.
+
+As a result, HMC often yields lower sample autocorrelation and higher effective sample sizes.
+
+## 3.3 Leapfrog Algorithm
+
+Exact Hamiltonian dynamics are usually not analytically tractable, so HMC uses the leapfrog integrator, which is time-reversible and approximately energy-preserving.
+
+Given current state $(\theta, p)$, step size $\epsilon$, and number of leapfrog steps $L$:
+
+1. Half-step momentum update:
+   $$
+   p \leftarrow p - \frac{\epsilon}{2} \nabla U(\theta).
+   $$
+2. Full-step position updates (repeated $L$ times):
+   $$
+   \theta \leftarrow \theta + \epsilon M^{-1}p,
+   $$
+   with intermediate momentum updates between position updates.
+3. Final half-step momentum update:
+   $$
+   p \leftarrow p - \frac{\epsilon}{2} \nabla U(\theta).
+   $$
+
+This produces a proposal $(\theta', p')$.
+
+## 3.4 Acceptance Step
+
+Because leapfrog integration is approximate, a Metropolis correction ensures exact targeting of the posterior:
+
+$$
+\alpha = \min\left(1, \exp\left[-H(\theta',p') + H(\theta,p)\right]\right).
+$$
+
+The proposal is accepted with probability $\alpha$.
+
+## 3.5 Model Specification
+
+A simple Normal model with unknown mean is used.
+
+Data model:
+
+$$
+y_i \mid \theta \sim \mathcal{N}(\theta, \sigma^2), \quad i=1,\dots,n,
+$$
+
+with known variance $\sigma^2$.
+
+Prior:
+
+$$
+\theta \sim \mathcal{N}(\mu_0, \tau_0^2).
+$$
+
+Hence, up to a normalizing constant,
+
+$$
+\log p(\theta \mid y) = -\frac{1}{2\sigma^2}\sum_{i=1}^n (y_i-\theta)^2 - \frac{1}{2\tau_0^2}(\theta-\mu_0)^2 + C.
+$$
+
+Its gradient is
+
+$$
+\nabla_\theta \log p(\theta \mid y) = \frac{1}{\sigma^2}\sum_{i=1}^n (y_i-\theta) - \frac{\theta-\mu_0}{\tau_0^2}.
+$$
+
+# R Codes
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+set.seed(354)
+```
+
+```{r data-generation}
+# Simulate data from a normal model
+n <- 120
+theta_true <- 2.5
+sigma2 <- 1.0
+y <- rnorm(n, mean = theta_true, sd = sqrt(sigma2))
+
+# Prior hyperparameters
+data <- list(
+  y = y,
+  sigma2 = sigma2,
+  mu0 = 0,
+  tau2 = 25
+)
+```
+
+```{r posterior-functions}
+# Log-posterior (up to an additive constant)
+log_posterior <- function(theta, data) {
+  y <- data$y
+  sigma2 <- data$sigma2
+  mu0 <- data$mu0
+  tau2 <- data$tau2
+
+  ll <- -0.5 / sigma2 * sum((y - theta)^2)
+  lp <- -0.5 / tau2 * (theta - mu0)^2
+  ll + lp
+}
+
+# Gradient of log-posterior
+grad_log_posterior <- function(theta, data) {
+  y <- data$y
+  sigma2 <- data$sigma2
+  mu0 <- data$mu0
+  tau2 <- data$tau2
+
+  grad_ll <- sum(y - theta) / sigma2
+  grad_lp <- -(theta - mu0) / tau2
+  grad_ll + grad_lp
+}
+
+# Potential energy and gradient of potential energy
+U <- function(theta, data) {
+  -log_posterior(theta, data)
+}
+
+grad_U <- function(theta, data) {
+  -grad_log_posterior(theta, data)
+}
+```
+
+```{r leapfrog-hmc}
+# Leapfrog integrator for one-dimensional theta
+leapfrog <- function(theta, p, step_size, L, data, M = 1) {
+  # Half-step momentum
+  p <- p - 0.5 * step_size * grad_U(theta, data)
+
+  # Alternate full position and momentum steps
+  for (i in seq_len(L)) {
+    theta <- theta + step_size * p / M
+
+    if (i != L) {
+      p <- p - step_size * grad_U(theta, data)
+    }
+  }
+
+  # Final half-step momentum
+  p <- p - 0.5 * step_size * grad_U(theta, data)
+
+  # Momentum negation ensures proposal symmetry
+  p <- -p
+
+  list(theta = theta, p = p)
+}
+
+# Hamiltonian function
+hamiltonian <- function(theta, p, data, M = 1) {
+  U(theta, data) + 0.5 * (p^2) / M
+}
+
+# HMC sampler
+hmc_sampler <- function(init_theta, iterations, step_size, L, data, M = 1) {
+  theta <- init_theta
+  samples <- numeric(iterations)
+  accepted <- 0
+
+  for (iter in seq_len(iterations)) {
+    current_theta <- theta
+    current_p <- rnorm(1, mean = 0, sd = sqrt(M))
+
+    proposal <- leapfrog(current_theta, current_p, step_size, L, data, M)
+    proposed_theta <- proposal$theta
+    proposed_p <- proposal$p
+
+    current_H <- hamiltonian(current_theta, current_p, data, M)
+    proposed_H <- hamiltonian(proposed_theta, proposed_p, data, M)
+
+    alpha <- min(1, exp(-proposed_H + current_H))
+
+    if (runif(1) < alpha) {
+      theta <- proposed_theta
+      accepted <- accepted + 1
+    }
+
+    samples[iter] <- theta
+  }
+
+  list(samples = samples, acceptance_rate = accepted / iterations)
+}
+```
+
+```{r rwm-code}
+# Random Walk Metropolis sampler for comparison
+rwm_sampler <- function(init_theta, iterations, proposal_sd, data) {
+  theta <- init_theta
+  samples <- numeric(iterations)
+  accepted <- 0
+
+  for (iter in seq_len(iterations)) {
+    proposal <- rnorm(1, mean = theta, sd = proposal_sd)
+
+    log_alpha <- log_posterior(proposal, data) - log_posterior(theta, data)
+
+    if (log(runif(1)) < log_alpha) {
+      theta <- proposal
+      accepted <- accepted + 1
+    }
+
+    samples[iter] <- theta
+  }
+
+  list(samples = samples, acceptance_rate = accepted / iterations)
+}
+```
+
+```{r run-samplers}
+iterations <- 10000
+burn_in <- 2000
+
+# HMC settings
+hmc_out <- hmc_sampler(
+  init_theta = 0,
+  iterations = iterations,
+  step_size = 0.12,
+  L = 18,
+  data = data,
+  M = 1
+)
+
+# RWM settings
+rwm_out <- rwm_sampler(
+  init_theta = 0,
+  iterations = iterations,
+  proposal_sd = 0.20,
+  data = data
+)
+
+hmc_samples <- hmc_out$samples[(burn_in + 1):iterations]
+rwm_samples <- rwm_out$samples[(burn_in + 1):iterations]
+
+hmc_acc <- hmc_out$acceptance_rate
+rwm_acc <- rwm_out$acceptance_rate
+
+hmc_acc
+rwm_acc
+```
+
+```{r posterior-benchmark}
+# Closed-form posterior for normal-normal model (for reference)
+post_var <- 1 / (length(y) / data$sigma2 + 1 / data$tau2)
+post_mean <- post_var * (sum(y) / data$sigma2 + data$mu0 / data$tau2)
+c(post_mean = post_mean, post_sd = sqrt(post_var))
+
+# Monte Carlo summaries
+summary_hmc <- c(mean = mean(hmc_samples), sd = sd(hmc_samples))
+summary_rwm <- c(mean = mean(rwm_samples), sd = sd(rwm_samples))
+summary_hmc
+summary_rwm
+```
+
+# Data Analysis and Interpretation
+
+```{r trace-plots, fig.width=10, fig.height=5}
+par(mfrow = c(1, 2))
+plot(hmc_samples, type = "l", col = "steelblue", lwd = 1,
+     main = "Trace Plot: HMC", xlab = "Iteration", ylab = expression(theta))
+abline(h = post_mean, col = "darkred", lty = 2, lwd = 2)
+
+plot(rwm_samples, type = "l", col = "darkorange", lwd = 1,
+     main = "Trace Plot: Random Walk Metropolis", xlab = "Iteration", ylab = expression(theta))
+abline(h = post_mean, col = "darkred", lty = 2, lwd = 2)
+```
+
+Interpretation: The HMC chain typically traverses the posterior region more rapidly and with less local sticking than the Random Walk Metropolis chain. This indicates faster mixing and more efficient movement through parameter space.
+
+```{r histogram-plots, fig.width=10, fig.height=5}
+par(mfrow = c(1, 2))
+hist(hmc_samples, breaks = 35, freq = FALSE, col = "lightblue", border = "white",
+     main = "Posterior Histogram: HMC", xlab = expression(theta))
+curve(dnorm(x, mean = post_mean, sd = sqrt(post_var)), add = TRUE, col = "darkred", lwd = 2)
+
+hist(rwm_samples, breaks = 35, freq = FALSE, col = "moccasin", border = "white",
+     main = "Posterior Histogram: RWM", xlab = expression(theta))
+curve(dnorm(x, mean = post_mean, sd = sqrt(post_var)), add = TRUE, col = "darkred", lwd = 2)
+```
+
+Interpretation: Both samplers recover the same posterior location and spread, confirming correctness. However, histogram smoothness for a given simulation budget is generally better for HMC due to more effective samples.
+
+```{r acf-plots, fig.width=10, fig.height=5}
+par(mfrow = c(1, 2))
+acf(hmc_samples, main = "Autocorrelation: HMC", col = "steelblue")
+acf(rwm_samples, main = "Autocorrelation: RWM", col = "darkorange")
+```
+
+Interpretation: HMC autocorrelation decays faster than RWM autocorrelation, indicating reduced dependence between successive draws and improved effective sampling efficiency.
+
+```{r numerical-comparison}
+# Simple effective sample size approximation using initial positive ACF sequence
+ess_estimate <- function(x, max_lag = 200) {
+  ac <- acf(x, lag.max = max_lag, plot = FALSE)$acf[-1]
+  positive_ac <- ac[ac > 0]
+  tau <- 1 + 2 * sum(positive_ac)
+  length(x) / tau
+}
+
+comp <- data.frame(
+  Sampler = c("HMC", "Random Walk Metropolis"),
+  Acceptance_Rate = c(hmc_acc, rwm_acc),
+  Posterior_Mean = c(mean(hmc_samples), mean(rwm_samples)),
+  Posterior_SD = c(sd(hmc_samples), sd(rwm_samples)),
+  ESS_Approx = c(ess_estimate(hmc_samples), ess_estimate(rwm_samples))
+)
+
+knitr::kable(comp, digits = 4, caption = "Performance Comparison: HMC vs Random Walk Metropolis")
+```
+
+Interpretation and comparison:
+
+1. HMC usually achieves efficient exploration through gradient-informed proposals.
+2. For similar computational budgets, HMC tends to deliver higher effective sample sizes.
+3. Random Walk Metropolis remains valid but often shows slower exploration and stronger serial dependence.
+4. Acceptance rates should be interpreted jointly with autocorrelation and ESS; high acceptance alone does not guarantee efficiency.
+
+# Conclusions
+
+This project implemented Hamiltonian Monte Carlo for Bayesian inference under a Normal model with unknown mean and compared it with Random Walk Metropolis.
+
+Key findings:
+
+1. HMC reduced random-walk behavior by using gradients of the log-posterior.
+2. HMC exhibited faster mixing and lower autocorrelation in posterior samples.
+3. Both algorithms targeted the same posterior distribution, but HMC achieved better sampling efficiency.
+
+Advantages of HMC:
+
+1. Efficient long-distance proposals.
+2. Improved effective sample size per iteration.
+3. Better exploration in many Bayesian models.
+
+Limitations and practical considerations:
+
+1. HMC requires gradient calculations, which may be complex for some models.
+2. Performance depends on tuning of step size $\epsilon$ and number of leapfrog steps $L$.
+3. In higher dimensions, mass-matrix tuning and adaptive warm-up strategies become important.
+
+Overall, HMC is a powerful and principled MCMC method for modern Bayesian computation when gradient information is available.
+
+# References
+
+1. Neal, R. M. (2011). MCMC Using Hamiltonian Dynamics. In S. Brooks, A. Gelman, G. Jones, and X.-L. Meng (Eds.), *Handbook of Markov Chain Monte Carlo* (pp. 113-162). Chapman and Hall/CRC.
+2. Gelman, A., Carlin, J. B., Stern, H. S., Dunson, D. B., Vehtari, A., and Rubin, D. B. (2013). *Bayesian Data Analysis* (3rd ed.). CRC Press.
+3. Robert, C. P., and Casella, G. (2004). *Monte Carlo Statistical Methods* (2nd ed.). Springer.
+4. Betancourt, M. (2017). A Conceptual Introduction to Hamiltonian Monte Carlo. *arXiv preprint* arXiv:1701.02434.
